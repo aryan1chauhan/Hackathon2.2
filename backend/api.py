@@ -22,9 +22,9 @@ from pydantic import BaseModel, Field
 
 from env import DisasterReliefEnv
 from agents import GreedyAgent, TaskExecutor, MultiAgentController
-from agents.ppo_agent import PPOFleetPolicy
 from backend.coordinator.simple_coordinator import SimpleCoordinator
 from coordinator.llm_coordinator import LLMCoordinator
+from coordinator.ppo_coordinator import HierarchicalPPOCoordinator
 
 logger = logging.getLogger(__name__)
 
@@ -97,7 +97,6 @@ class SimulationManager:
         self.controller: Optional[Any] = None
         self.executor: Optional[TaskExecutor] = None
         self.coordinator: Optional[Any] = None
-        self.ppo_policy: Optional[PPOFleetPolicy] = None
         self._interim_coordinator = SimpleCoordinator(assign_interval=1, urgency_weight=4.0)
         self._llm_task: Optional[asyncio.Task] = None
         self._llm_task_meta: Optional[Tuple[int, int]] = None
@@ -137,7 +136,6 @@ class SimulationManager:
         self.previous_rescued_ids = set()
         self.previous_died_ids = set()
         self.last_assignments = {i: None for i in range(req.num_agents)}
-        self.ppo_policy = None
 
         if self.mode == "greedy":
             self.controller = MultiAgentController([GreedyAgent(i) for i in range(req.num_agents)])
@@ -153,9 +151,8 @@ class SimulationManager:
             self.coordinator = LLMCoordinator()
         elif self.mode == "ppo":
             self.controller = None
-            self.executor = None
-            self.coordinator = None
-            self.ppo_policy = PPOFleetPolicy(num_agents=req.num_agents)
+            self.executor = TaskExecutor(num_agents=req.num_agents)
+            self.coordinator = HierarchicalPPOCoordinator()
         else:
             # Default fallback to coordinated
             self.mode = "coordinated"
@@ -176,13 +173,7 @@ class SimulationManager:
         if self.mode == "greedy":
             actions = self.controller.act(obs)
             assignments = {i: "greedy_nearest" for i in range(len(self.env.agents))}
-        elif self.mode == "ppo":
-            if self.ppo_policy is None:
-                self.ppo_policy = PPOFleetPolicy(num_agents=len(self.env.agents))
-            actions = self.ppo_policy.act_env(self.env)
-            label = "ppo_policy" if self.ppo_policy.model is not None else "ppo_fallback"
-            assignments = {i: label for i in range(len(self.env.agents))}
-        elif self.mode == "coordinated":
+        elif self.mode in ("coordinated", "ppo"):
             # Active, uncarried victims plus victims currently carried by each agent
             carried_vids = {
                 v.id
@@ -208,7 +199,20 @@ class SimulationManager:
                 else:
                     claimed_vids.add(target_vid)
 
-            raw_assignments = self.coordinator.assign(obs, step=current_step)
+            if isinstance(self.coordinator, HierarchicalPPOCoordinator):
+                skip_agents = {
+                    aid
+                    for aid in range(len(self.env.agents))
+                    if self.executor._targets[aid] is not None
+                }
+                raw_assignments = self.coordinator.assign(
+                    obs,
+                    step=current_step,
+                    claimed_vids=claimed_vids,
+                    skip_agents=skip_agents,
+                )
+            else:
+                raw_assignments = self.coordinator.assign(obs, step=current_step)
             for aid_key, task in raw_assignments.items():
                 aid = int(aid_key)
                 if task is not None and self.executor._targets[aid] is None:

@@ -226,7 +226,10 @@ def test_ppo_mode_runner_and_api_endpoints():
     body = r_step.json()
     assert body["state"]["step"] == 1
     assert len(body["events"]["assignments"]) == 3
-    assert all(v in ("ppo_policy", "ppo_fallback") for v in body["events"]["assignments"].values())
+    assert all(
+        v is None or (isinstance(v, str) and v.startswith("rescue V"))
+        for v in body["events"]["assignments"].values()
+    )
 
 
 def test_api_serializes_multi_victim_inventory():

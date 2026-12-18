@@ -16,9 +16,9 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 from env import DisasterReliefEnv
 from agents import GreedyAgent, TaskExecutor, MultiAgentController
-from agents.ppo_agent import PPOFleetPolicy
 from backend.coordinator.simple_coordinator import SimpleCoordinator
 from coordinator.llm_coordinator import LLMCoordinator
+from coordinator.ppo_coordinator import HierarchicalPPOCoordinator
 
 
 def _parse_victim_id(task: Optional[str]) -> Optional[int]:
@@ -57,7 +57,6 @@ def run_episode(
     obs = env.reset()
 
     mode = mode.lower()
-    ppo_policy = None
     if mode == "greedy":
         controller = MultiAgentController([GreedyAgent(i) for i in range(num_agents)])
         coordinator = None
@@ -72,9 +71,8 @@ def run_episode(
         executor = TaskExecutor(num_agents=num_agents)
     elif mode == "ppo":
         controller = None
-        coordinator = None
-        executor = None
-        ppo_policy = PPOFleetPolicy(num_agents=num_agents)
+        coordinator = HierarchicalPPOCoordinator()
+        executor = TaskExecutor(num_agents=num_agents)
     else:
         raise ValueError(f"Unknown mode: {mode}. Must be 'greedy', 'coordinated', 'llm', or 'ppo'.")
 
@@ -88,10 +86,6 @@ def run_episode(
         if mode == "greedy":
             actions = controller.act(obs)
             assignments = {str(i): "greedy_nearest" for i in range(num_agents)}
-        elif mode == "ppo":
-            actions = ppo_policy.act_env(env)
-            label = "ppo_policy" if ppo_policy.model is not None else "ppo_fallback"
-            assignments = {str(i): label for i in range(num_agents)}
         else:
             carried_vids = {
                 v.id
@@ -117,7 +111,20 @@ def run_episode(
                 else:
                     claimed_vids.add(target_vid)
 
-            raw_assignments = coordinator.assign(obs, step=s)
+            if isinstance(coordinator, HierarchicalPPOCoordinator):
+                skip_agents = {
+                    aid
+                    for aid in range(len(env.agents))
+                    if executor._targets[aid] is not None
+                }
+                raw_assignments = coordinator.assign(
+                    obs,
+                    step=s,
+                    claimed_vids=claimed_vids,
+                    skip_agents=skip_agents,
+                )
+            else:
+                raw_assignments = coordinator.assign(obs, step=s)
             for aid_key, task in raw_assignments.items():
                 aid = int(aid_key)
                 if task is not None and executor._targets[aid] is None:

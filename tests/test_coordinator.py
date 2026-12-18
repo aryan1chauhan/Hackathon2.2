@@ -195,3 +195,69 @@ def test_llm_coordinator_rejects_out_of_order_cache_overwrite():
     t_old.join(timeout=2.0)
     assert coord.last_assigned_step == 5
     assert coord.current_assignments["0"] == f"rescue V{v1.id}"
+
+
+def test_hierarchical_ppo_missing_model_fallback():
+    """Verify HierarchicalPPOCoordinator falls back cleanly when model file is missing."""
+    from coordinator.ppo_coordinator import HierarchicalPPOCoordinator
+
+    coord = HierarchicalPPOCoordinator(model_path="non_existent_ppo_coordinator.zip")
+    assert coord.model is None
+
+    env = DisasterReliefEnv(grid_size=8, num_agents=3, max_victims=4, seed=42)
+    obs = env.reset()
+    assignments = coord.assign(obs, step=0)
+
+    assert set(assignments.keys()) == {0, 1, 2}
+    assert all(task is None for task in assignments.values())
+
+
+def test_hierarchical_ppo_dynamic_agents_capacity_and_no_duplicates():
+    """Verify HierarchicalPPOCoordinator supports != 3 agents, skips full agents, and avoids duplicates."""
+    from coordinator.ppo_coordinator import HierarchicalPPOCoordinator, OBS_DIM
+
+    seen_shapes = []
+
+    class SlotZeroModel:
+        def predict(self, feat, deterministic=True):
+            seen_shapes.append(feat.shape)
+            return 0, None
+
+    env = DisasterReliefEnv(grid_size=8, num_agents=5, max_victims=0, seed=42)
+    env.reset()
+    env.obstacles = set()
+    env.grid[:, :] = 0
+    env.victims = []
+
+    for i, pos in enumerate([(0, 0), (1, 0), (2, 0), (3, 0), (4, 0)]):
+        env.agents[i].pos = pos
+
+    # Agent 0 is at full max_capacity=2 and must not be assigned a new target
+    vc1 = env._spawn_victim(pos=(0, 0), severity=Severity.STABLE)
+    vc2 = env._spawn_victim(pos=(0, 0), severity=Severity.CRITICAL)
+    env.agents[0].max_capacity = 2
+    env.agents[0].inventory = [vc1, vc2]
+    env.agents[0].state = "carrying"
+
+    v_claimed = env._spawn_victim(pos=(7, 7), severity=Severity.CRITICAL)
+    v_free = [
+        env._spawn_victim(pos=(1, 2), severity=Severity.SERIOUS),
+        env._spawn_victim(pos=(2, 2), severity=Severity.SERIOUS),
+        env._spawn_victim(pos=(3, 2), severity=Severity.STABLE),
+    ]
+    free_tasks = {f"rescue V{v.id}" for v in v_free}
+
+    coord = HierarchicalPPOCoordinator(model_path="non_existent_ppo_coordinator.zip")
+    coord.model = SlotZeroModel()
+
+    assignments = coord.assign(env.get_observation(), step=0, claimed_vids={v_claimed.id})
+
+    assert set(assignments.keys()) == {0, 1, 2, 3, 4}
+    assert assignments[0] is None  # At full capacity
+    assigned = [task for task in assignments.values() if task is not None]
+    assert len(assigned) == len(set(assigned)) == 3  # No duplicate victim IDs
+    assert set(assigned) == free_tasks
+    assert f"rescue V{v_claimed.id}" not in assigned
+    assert f"rescue V{vc1.id}" not in assigned
+    assert f"rescue V{vc2.id}" not in assigned
+    assert seen_shapes and all(shape == (OBS_DIM,) for shape in seen_shapes)

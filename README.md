@@ -9,13 +9,13 @@ A multi-agent disaster-relief simulation, coordination benchmark, and interactiv
   - **`greedy`**: Decentralized nearest-victim heuristic (ignores obstacles and deconfliction).
   - **`coordinated`**: Hungarian minimum-cost bipartite matching (`SimpleCoordinator`) paired with an A* `TaskExecutor`, duplicate-target prevention, and shelter-biased multi-victim pickup.
   - **`llm`**: Gemini strategic macro-planner (`LLMCoordinator`) with schema validation, target deduplication, async background execution in the API, and an offline heuristic circuit breaker fallback.
-  - **`ppo`**: Joint-action Stable-Baselines3 PPO policy (`PPOFleetPolicy`) sharing the flat observation builder from `agents/rl_utils.py`.
+  - **`ppo`**: Hierarchical PPO macro-assigner (`HierarchicalPPOCoordinator`, `coordinator/ppo_coordinator.py`) using `models/ppo_coordinator.zip`—a parameter-shared 50-dim relative-feature PPO policy trained on `50k` decisions via `scripts/train_ppo_coordinator.py` and paired with `TaskExecutor` for A* navigation (works for any `num_agents`). Legacy low-level `agents/ppo_agent.py` (`PPOFleetPolicy`) / `models/ppo_agent.zip` / `scripts/train_ppo.py` remain in the repo as the low-level RL baseline.
 - **Tactical Web Dashboard (`frontend/`)**: Vanilla HTML/CSS/JS dashboard served directly by FastAPI with live grid rendering, mode switching across all four strategies, fleet telemetry (including `carrying/max_capacity`), KPI ribbon, and escaped incident logs.
 - **Metrics & Benchmarks**: Tracks rescues, casualties, survival rate, average rescued wait time, and Jain's Fairness Index.
 
 ## Prerequisites & Setup
 
-- **Python 3.12+** recommended (dependencies and the saved `models/ppo_agent.zip` checkpoint target Python 3.12).
+- **Python 3.12+** recommended (dependencies and the saved `models/ppo_coordinator.zip` / `models/ppo_agent.zip` checkpoints target Python 3.12).
 
 ```bash
 git clone https://github.com/aryan1chauhan/Hackathon2.2.git
@@ -73,19 +73,34 @@ python scripts/compare_modes.py --live-llm
 
 Outputs `scripts/benchmark_results.csv` and `scripts/benchmark_report.md` (both gitignored) with dynamically generated takeaways.
 
+Verified 5-seed summary (`seeds=[42, 101, 202, 303, 404]`, `steps=40`, `num_agents=3`, `num_victims=8`, offline LLM fallback):
+
+| Mode | Mean Rescued | Mean Casualties | Survival Rate | Jain's Fairness | Avg Wait Time |
+| --- | --- | --- | --- | --- | --- |
+| Greedy | `1.40 ± 1.85` | `0.80` | `50.0%` | `0.6615` | `6.93s` |
+| Coordinated (Hungarian) | `7.40 ± 1.85` | `0.00` | `100.0%` | `0.9201` | `10.24s` |
+| LLM (offline fallback) | `5.80 ± 1.17` | `0.00` | `100.0%` | `0.8662` | `11.91s` |
+| PPO (Hierarchical) | `8.00 ± 1.41` | `0.00` | `100.0%` | `0.8216` | `13.24s` |
+
 ### 4. PPO Policy Training
 
-> **Note:** The checked-in `models/ppo_agent.zip` is a quick-trained **5,000-step baseline checkpoint** (`obs_dim=52` matching default `num_agents=3`, `max_victims=8`) intended for end-to-end wiring and smoke tests—it is undertrained on the sparse reward signal. For stronger performance, run a longer training job:
+`mode="ppo"` uses the **hierarchical PPO task assigner** (`models/ppo_coordinator.zip`, parameter-shared 50-dim relative-feature policy trained on `50k` decisions, paired with `TaskExecutor` for any `num_agents`). To retrain it:
 
 ```bash
-python scripts/train_ppo.py --timesteps 50000 --save-path models/ppo_agent.zip
+python scripts/train_ppo_coordinator.py --timesteps 50000
 ```
 
-Changing `num_agents` or `num_victims` away from the trained checkpoint's shape causes `PPOFleetPolicy` to log a warning and fall back cleanly to `ACTION_STAY`.
+> **Legacy low-level RL baseline:** `agents/ppo_agent.py` (`PPOFleetPolicy`), `models/ppo_agent.zip` (quick-trained 5k-step checkpoint, `obs_dim=52` for `num_agents=3`, `max_victims=8`), and `scripts/train_ppo.py` remain available for low-level joint-action experiments:
+>
+> ```bash
+> python scripts/train_ppo.py --timesteps 50000 --save-path models/ppo_agent.zip
+> ```
+>
+> Changing `num_agents` or `num_victims` away from `models/ppo_agent.zip`'s shape causes `PPOFleetPolicy` to log a warning and fall back cleanly to `ACTION_STAY`.
 
 ### 5. Running the Test Suite
 
-The full pytest suite runs **100% offline** (live Gemini calls are mocked):
+The full pytest suite (**55 tests**) runs **100% offline** (live Gemini calls are mocked):
 
 ```bash
 pytest -v
@@ -116,7 +131,7 @@ Hackathon2.2/
 │   ├── agent_interface.py     # Abstract AgentInterface
 │   ├── greedy_agent.py        # Decentralized GreedyAgent + MultiAgentController
 │   ├── pathfinding.py         # 4-connected A* search with dynamic obstacle avoidance
-│   ├── ppo_agent.py           # PPOFleetPolicy loader with dynamic fallback & shape checks
+│   ├── ppo_agent.py           # Legacy low-level PPOFleetPolicy baseline loader
 │   ├── rl_utils.py            # DisasterGymWrapper + shared extract_flat_observation()
 │   └── simple_executor.py     # TaskExecutor (A* navigation, reservations, pickups/dropoffs)
 ├── backend/                   # FastAPI REST gateway, runner, Hungarian assigner
@@ -125,7 +140,8 @@ Hackathon2.2/
 │   └── coordinator/
 │       └── simple_coordinator.py  # Hungarian bipartite matching coordinator
 ├── coordinator/
-│   └── llm_coordinator.py     # Gemini LLMCoordinator, JSON validator, heuristic fallback
+│   ├── llm_coordinator.py     # Gemini LLMCoordinator, JSON validator, heuristic fallback
+│   └── ppo_coordinator.py     # HierarchicalPPOCoordinator (50-dim shared PPO assigner)
 ├── env/
 │   ├── constants.py           # Actions, CellType, Severity, DEFAULT_MAX_WAITS
 │   ├── disaster_env.py        # DisasterReliefEnv, Agent (max_capacity=2), Victim
@@ -135,10 +151,12 @@ Hackathon2.2/
 │   ├── script.js
 │   └── style.css
 ├── models/
-│   └── ppo_agent.zip          # Quick-trained 5k-step PPO baseline checkpoint (obs_dim=52)
+│   ├── ppo_coordinator.zip    # Hierarchical PPO macro-assigner checkpoint (50k decisions)
+│   └── ppo_agent.zip          # Legacy low-level 5k-step PPO baseline checkpoint (obs_dim=52)
 ├── scripts/
 │   ├── compare_modes.py       # 5-seed benchmark across greedy/coordinated/llm/ppo
-│   └── train_ppo.py           # Stable-Baselines3 PPO training script
+│   ├── train_ppo_coordinator.py  # Hierarchical PPO task-assigner training script
+│   └── train_ppo.py           # Legacy low-level PPO baseline training script
 ├── tests/                     # Offline pytest suite + standalone run_tests.py
 ├── run_demo.py / .bat / .sh   # Headless CLI demo launcher
 └── requirements.txt           # Python dependencies
