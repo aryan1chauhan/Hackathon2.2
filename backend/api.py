@@ -18,14 +18,35 @@ from fastapi import FastAPI, WebSocket, WebSocketDisconnect
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.staticfiles import StaticFiles
 from fastapi.responses import RedirectResponse, JSONResponse
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
 from env import DisasterReliefEnv, CellType, Severity
 from agents import GreedyAgent, TaskExecutor, MultiAgentController
+from agents.ppo_agent import PPOFleetPolicy
 from backend.coordinator.simple_coordinator import SimpleCoordinator
 from coordinator.llm_coordinator import LLMCoordinator
 
 logger = logging.getLogger(__name__)
+
+
+def _agent_carry_fields(agent: Any) -> Dict[str, Any]:
+    """Serializes multi-victim inventory state while preserving legacy single-victim fields."""
+    if isinstance(agent, dict):
+        raw_inv = agent.get("inventory")
+        if raw_inv is None:
+            raw_inv = [agent.get("carrying")] if agent.get("carrying") is not None else []
+        inv_ids = [int(vid) for vid in raw_inv if vid is not None]
+        max_capacity = int(agent.get("max_capacity", 2))
+    else:
+        inv_objs = agent.inventory or ([agent.carrying_victim] if agent.carrying_victim is not None else [])
+        inv_ids = [int(v.id) for v in inv_objs if v is not None]
+        max_capacity = int(getattr(agent, "max_capacity", 2))
+    return {
+        "carrying": inv_ids[0] if inv_ids else None,
+        "carrying_victim_ids": inv_ids,
+        "carrying_count": len(inv_ids),
+        "max_capacity": max_capacity,
+    }
 
 
 def _parse_victim_id(task: Optional[str]) -> Optional[int]:
@@ -58,12 +79,12 @@ app.add_middleware(
 
 
 class ResetRequest(BaseModel):
-    mode: str = "coordinated"  # "greedy", "coordinated", or "llm"
+    mode: str = "coordinated"  # "greedy", "coordinated", "llm", or "ppo"
     seed: int = 42
-    grid_size: int = 10
-    num_agents: int = 3
-    num_victims: int = 8
-    num_obstacles: int = 12
+    grid_size: int = Field(default=10, ge=4, le=50)
+    num_agents: int = Field(default=3, ge=1, le=20)
+    num_victims: int = Field(default=8, ge=0, le=100)
+    num_obstacles: int = Field(default=8, ge=0, le=200)
 
 
 class SimulationManager:
@@ -76,6 +97,7 @@ class SimulationManager:
         self.controller: Optional[Any] = None
         self.executor: Optional[TaskExecutor] = None
         self.coordinator: Optional[Any] = None
+        self.ppo_policy: Optional[PPOFleetPolicy] = None
         self._interim_coordinator = SimpleCoordinator(assign_interval=1, urgency_weight=4.0)
         self._llm_task: Optional[asyncio.Task] = None
         self._llm_task_meta: Optional[Tuple[int, int]] = None
@@ -106,6 +128,7 @@ class SimulationManager:
             grid_size=req.grid_size,
             num_agents=req.num_agents,
             max_victims=req.num_victims,
+            num_obstacles=req.num_obstacles,
             num_shelters=2,
             num_depots=2,
             seed=self.seed,
@@ -114,6 +137,7 @@ class SimulationManager:
         self.previous_rescued_ids = set()
         self.previous_died_ids = set()
         self.last_assignments = {i: None for i in range(req.num_agents)}
+        self.ppo_policy = None
 
         if self.mode == "greedy":
             self.controller = MultiAgentController([GreedyAgent(i) for i in range(req.num_agents)])
@@ -127,6 +151,11 @@ class SimulationManager:
             self.controller = None
             self.executor = TaskExecutor(num_agents=req.num_agents)
             self.coordinator = LLMCoordinator()
+        elif self.mode == "ppo":
+            self.controller = None
+            self.executor = None
+            self.coordinator = None
+            self.ppo_policy = PPOFleetPolicy(num_agents=req.num_agents)
         else:
             # Default fallback to coordinated
             self.mode = "coordinated"
@@ -147,6 +176,12 @@ class SimulationManager:
         if self.mode == "greedy":
             actions = self.controller.act(obs)
             assignments = {i: "greedy_nearest" for i in range(len(self.env.agents))}
+        elif self.mode == "ppo":
+            if self.ppo_policy is None:
+                self.ppo_policy = PPOFleetPolicy(num_agents=len(self.env.agents))
+            actions = self.ppo_policy.act_env(self.env)
+            label = "ppo_policy" if self.ppo_policy.model is not None else "ppo_fallback"
+            assignments = {i: label for i in range(len(self.env.agents))}
         elif self.mode == "coordinated":
             # Active, uncarried victims plus victims currently carried by each agent
             carried_vids = {
@@ -359,7 +394,7 @@ class SimulationManager:
                 "id": int(a.id),
                 "pos": [int(a.pos[0]), int(a.pos[1])],
                 "state": str(a.state),
-                "carrying": int(a.carrying_victim.id) if a.carrying_victim else None,
+                **_agent_carry_fields(a),
                 "total_rescues": int(a.total_rescues),
                 "total_moves": int(a.total_moves),
                 "current_task": self.last_assignments.get(a.id),
@@ -420,7 +455,7 @@ class SimulationManager:
                 "id": int(a["id"]),
                 "pos": [int(a["pos"][0]), int(a["pos"][1])],
                 "state": str(a["state"]),
-                "carrying": int(a["carrying"]) if a["carrying"] is not None else None,
+                **_agent_carry_fields(a),
                 "total_rescues": int(a.get("total_rescues", 0)),
                 "total_moves": int(a.get("total_moves", 0)),
                 "current_task": self.last_assignments.get(a["id"]),

@@ -111,3 +111,16 @@ def test_gym_wrapper_excludes_carried_victims_from_observation():
         int(obs_after[victim_start + i * 4 + 3]) for i in range(env.max_victims)
     )
     assert active_after == active_before - 1
+
+
+def test_ppo_fleet_policy_dynamic_num_agents_and_shape_mismatch():
+    """Verify fallback returns num_agents actions and handles shape mismatch cleanly."""
+    policy_5 = PPOFleetPolicy("non_existent_model.zip", num_agents=5)
+    actions_5 = policy_5.act_joint(np.zeros(52, dtype=np.float32))
+    assert actions_5 == [ACTION_STAY] * 5
+
+    # Loaded default model (obs_dim=52, num_agents=3) must fall back on mismatched shape
+    policy_loaded = PPOFleetPolicy("models/ppo_agent.zip", num_agents=2)
+    if policy_loaded.model is not None:
+        mismatch_actions = policy_loaded.act_joint(np.zeros(12, dtype=np.float32), num_agents=2)
+        assert mismatch_actions == [ACTION_STAY, ACTION_STAY]

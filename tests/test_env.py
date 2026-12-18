@@ -184,3 +184,20 @@ def test_inter_agent_collision_prevention():
     # Swap is prevented; neither agent can move into the other's occupied cell
     assert env.agents[0].pos == (3, 2)
     assert env.agents[1].pos == (4, 2)
+
+
+def test_env_custom_num_obstacles_and_safety_cap():
+    """Verify DisasterReliefEnv honors num_obstacles and caps safely at free cells."""
+    env_custom = DisasterReliefEnv(grid_size=8, num_agents=2, num_obstacles=14, seed=42)
+    assert len(env_custom.obstacles) == 14
+
+    env_zero = DisasterReliefEnv(grid_size=6, num_agents=1, num_obstacles=0, seed=42)
+    assert len(env_zero.obstacles) == 0
+
+    # High value on 4x4 grid (16 cells - 2 shelters - 2 depots = 12 max free cells)
+    env_cap = DisasterReliefEnv(grid_size=4, num_agents=1, num_obstacles=999, seed=42)
+    assert len(env_cap.obstacles) == 12
+    for s in env_cap.shelters:
+        assert s not in env_cap.obstacles
+    for d in env_cap.depots:
+        assert d not in env_cap.obstacles

@@ -23,6 +23,61 @@ from env import DisasterReliefEnv, CellType, Severity
 from env.constants import ACTION_STAY
 
 
+def extract_flat_observation(env: DisasterReliefEnv, max_victims: Optional[int] = None) -> np.ndarray:
+    """Flattens DisasterReliefEnv state into the 1D float32 vector used by PPO."""
+    victim_slots = max_victims if max_victims is not None else env.max_victims
+    features = []
+
+    # 1. Agents (4 features each)
+    for a in env.agents:
+        features.extend([
+            float(a.pos[0]),
+            float(a.pos[1]),
+            1.0 if a.carrying_victim is not None else 0.0,
+            float(a.total_rescues),
+        ])
+
+    # 2. Shelters (2 features each, up to 2)
+    shelters = list(env.shelters)
+    for i in range(2):
+        if i < len(shelters):
+            features.extend([float(shelters[i][0]), float(shelters[i][1])])
+        else:
+            features.extend([0.0, 0.0])
+
+    # 3. Depots (2 features each, up to 2)
+    depots = list(env.depots)
+    for i in range(2):
+        if i < len(depots):
+            features.extend([float(depots[i][0]), float(depots[i][1])])
+        else:
+            features.extend([0.0, 0.0])
+
+    # 4. Victims (4 features each, up to victim_slots; exclude carried victims)
+    carried_ids = {
+        v.id
+        for a in env.agents
+        for v in (a.inventory or ([a.carrying_victim] if a.carrying_victim is not None else []))
+    }
+    active_victims = [
+        v for v in env.victims
+        if not v.rescued and not v.died and v.id not in carried_ids
+    ]
+    for i in range(victim_slots):
+        if i < len(active_victims):
+            v = active_victims[i]
+            features.extend([
+                float(v.pos[0]),
+                float(v.pos[1]),
+                float(v.urgency()),
+                1.0,
+            ])
+        else:
+            features.extend([0.0, 0.0, 0.0, 0.0])
+
+    return np.array(features, dtype=np.float32)
+
+
 class DisasterGymWrapper(gym.Env):
     """
     Gymnasium-compliant wrapper for DisasterReliefEnv.
@@ -71,56 +126,7 @@ class DisasterGymWrapper(gym.Env):
         )
 
     def _extract_observation(self, obs: Dict[str, Any]) -> np.ndarray:
-        features = []
-
-        # 1. Agents (4 features each)
-        for a in self.env.agents:
-            features.extend([
-                float(a.pos[0]),
-                float(a.pos[1]),
-                1.0 if a.carrying_victim is not None else 0.0,
-                float(a.total_rescues),
-            ])
-
-        # 2. Shelters (2 features each, up to 2)
-        shelters = list(self.env.shelters)
-        for i in range(2):
-            if i < len(shelters):
-                features.extend([float(shelters[i][0]), float(shelters[i][1])])
-            else:
-                features.extend([0.0, 0.0])
-
-        # 3. Depots (2 features each, up to 2)
-        depots = list(self.env.depots)
-        for i in range(2):
-            if i < len(depots):
-                features.extend([float(depots[i][0]), float(depots[i][1])])
-            else:
-                features.extend([0.0, 0.0])
-
-        # 4. Victims (4 features each, up to max_victims; exclude carried victims)
-        carried_ids = {
-            v.id
-            for a in self.env.agents
-            for v in (a.inventory or ([a.carrying_victim] if a.carrying_victim is not None else []))
-        }
-        active_victims = [
-            v for v in self.env.victims
-            if not v.rescued and not v.died and v.id not in carried_ids
-        ]
-        for i in range(self.max_victims):
-            if i < len(active_victims):
-                v = active_victims[i]
-                features.extend([
-                    float(v.pos[0]),
-                    float(v.pos[1]),
-                    float(v.urgency()),
-                    1.0,
-                ])
-            else:
-                features.extend([0.0, 0.0, 0.0, 0.0])
-
-        return np.array(features, dtype=np.float32)
+        return extract_flat_observation(self.env, max_victims=self.max_victims)
 
     def reset(
         self,

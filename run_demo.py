@@ -23,14 +23,22 @@ def main():
         "--mode",
         type=str,
         default="coordinated",
-        choices=["greedy", "coordinated", "llm"],
-        help="Coordination architecture: greedy (decentralized), coordinated (Hungarian), or llm (cognitive broker).",
+        choices=["greedy", "coordinated", "llm", "ppo"],
+        help="Coordination architecture: greedy, coordinated (Hungarian), llm (cognitive broker), or ppo (RL policy).",
     )
     parser.add_argument("--steps", type=int, default=40, help="Number of simulation steps to execute.")
     parser.add_argument("--seed", type=int, default=42, help="Random seed for world generation.")
     parser.add_argument("--grid-size", type=int, default=10, help="Grid size (N x N).")
     parser.add_argument("--agents", type=int, default=3, help="Number of relief agents.")
     parser.add_argument("--victims", type=int, default=8, help="Number of initial victims.")
+    parser.add_argument(
+        "--obstacles",
+        "--num-obstacles",
+        dest="num_obstacles",
+        type=int,
+        default=8,
+        help="Number of debris obstacles on the grid.",
+    )
     parser.add_argument("--export", type=str, default="trace.json", help="Path to export trace JSON file.")
     parser.add_argument("--quiet", action="store_true", help="Suppress verbose step logs.")
 
@@ -48,6 +56,7 @@ def main():
         grid_size=args.grid_size,
         num_agents=args.agents,
         num_victims=args.victims,
+        num_obstacles=args.num_obstacles,
         export_path=args.export,
         verbose=not args.quiet,
     )

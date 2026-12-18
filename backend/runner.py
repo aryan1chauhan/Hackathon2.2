@@ -16,6 +16,7 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 from env import DisasterReliefEnv
 from agents import GreedyAgent, TaskExecutor, MultiAgentController
+from agents.ppo_agent import PPOFleetPolicy
 from backend.coordinator.simple_coordinator import SimpleCoordinator
 from coordinator.llm_coordinator import LLMCoordinator
 
@@ -39,7 +40,7 @@ def run_episode(
     grid_size: int = 10,
     num_agents: int = 3,
     num_victims: int = 8,
-    num_obstacles: int = 12,
+    num_obstacles: int = 8,
     export_path: Optional[str] = None,
     verbose: bool = True,
 ) -> Dict[str, Any]:
@@ -50,11 +51,13 @@ def run_episode(
         grid_size=grid_size,
         num_agents=num_agents,
         max_victims=num_victims,
+        num_obstacles=num_obstacles,
         seed=seed,
     )
     obs = env.reset()
 
     mode = mode.lower()
+    ppo_policy = None
     if mode == "greedy":
         controller = MultiAgentController([GreedyAgent(i) for i in range(num_agents)])
         coordinator = None
@@ -67,8 +70,13 @@ def run_episode(
         controller = None
         coordinator = LLMCoordinator()
         executor = TaskExecutor(num_agents=num_agents)
+    elif mode == "ppo":
+        controller = None
+        coordinator = None
+        executor = None
+        ppo_policy = PPOFleetPolicy(num_agents=num_agents)
     else:
-        raise ValueError(f"Unknown mode: {mode}. Must be 'greedy', 'coordinated', or 'llm'.")
+        raise ValueError(f"Unknown mode: {mode}. Must be 'greedy', 'coordinated', 'llm', or 'ppo'.")
 
     trace: List[Dict[str, Any]] = []
     start_time = time.time()
@@ -80,6 +88,10 @@ def run_episode(
         if mode == "greedy":
             actions = controller.act(obs)
             assignments = {str(i): "greedy_nearest" for i in range(num_agents)}
+        elif mode == "ppo":
+            actions = ppo_policy.act_env(env)
+            label = "ppo_policy" if ppo_policy.model is not None else "ppo_fallback"
+            assignments = {str(i): label for i in range(num_agents)}
         else:
             carried_vids = {
                 v.id
@@ -127,6 +139,16 @@ def run_episode(
             "step": s,
             "actions": [int(a) for a in actions],
             "assignments": assignments,
+            "agent_carrying": [
+                {
+                    "id": int(a.id),
+                    "carrying": a.carrying_victim_id,
+                    "carrying_victim_ids": [int(v.id) for v in a.inventory],
+                    "carrying_count": len(a.inventory),
+                    "max_capacity": int(a.max_capacity),
+                }
+                for a in env.agents
+            ],
             "total_rescued": int(env.total_rescued),
             "total_died": int(env.total_died),
             "active_victims": len([v for v in env.victims if not v.rescued and not v.died]),
@@ -179,9 +201,18 @@ def run_episode(
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description="Headless Episode Runner")
-    parser.add_argument("--mode", type=str, default="coordinated", choices=["greedy", "coordinated", "llm"])
+    parser.add_argument(
+        "--mode",
+        type=str,
+        default="coordinated",
+        choices=["greedy", "coordinated", "llm", "ppo"],
+    )
     parser.add_argument("--steps", type=int, default=40)
     parser.add_argument("--seed", type=int, default=42)
+    parser.add_argument("--grid-size", type=int, default=10)
+    parser.add_argument("--num-agents", type=int, default=3)
+    parser.add_argument("--num-victims", type=int, default=8)
+    parser.add_argument("--num-obstacles", type=int, default=8)
     parser.add_argument("--export", type=str, default=None)
     args = parser.parse_args()
 
@@ -189,6 +220,10 @@ if __name__ == "__main__":
         mode=args.mode,
         steps=args.steps,
         seed=args.seed,
+        grid_size=args.grid_size,
+        num_agents=args.num_agents,
+        num_victims=args.num_victims,
+        num_obstacles=args.num_obstacles,
         export_path=args.export,
         verbose=True,
     )

@@ -85,14 +85,20 @@ class SimpleCoordinator:
 
         for i, agent in enumerate(agents_data):
             agent_pos = tuple(agent["pos"])
-            is_carrying = (
-                agent.get("carrying") is not None
-                or agent.get("state") == STATE_CARRYING
+            inv_ids = agent.get("inventory")
+            if inv_ids is None:
+                inv_ids = [agent.get("carrying")] if agent.get("carrying") is not None else []
+            carrying_count = len(inv_ids)
+            max_capacity = int(agent.get("max_capacity", 2))
+            is_at_capacity = carrying_count >= max_capacity
+            is_partially_carrying = (
+                (0 < carrying_count < max_capacity)
+                or (carrying_count == 0 and agent.get("state") == STATE_CARRYING)
             )
 
             for j, victim in enumerate(active_victims):
-                if is_carrying:
-                    # Heavily penalize assigning an agent already carrying a victim
+                if is_at_capacity:
+                    # Hard-block agents already at full carrying capacity
                     cost_matrix[i, j] = 1e6
                 else:
                     v_pos = tuple(victim["pos"])
@@ -104,6 +110,14 @@ class SimpleCoordinator:
 
                     if dist >= 1e6:
                         cost_matrix[i, j] = 1e6
+                    elif is_partially_carrying:
+                        # Shelter-bias soft guard: only allow opportunistic adjacent/co-located pickup
+                        # so a partially loaded agent does not detour across the map with a boarded victim.
+                        if dist <= 1:
+                            urgency = float(victim.get("urgency", 1.0))
+                            cost_matrix[i, j] = float(dist) + 2.0 - (self.urgency_weight * urgency)
+                        else:
+                            cost_matrix[i, j] = 1e6
                     else:
                         urgency = float(victim.get("urgency", 1.0))
                         # Lower cost means higher priority assignment

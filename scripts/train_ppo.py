@@ -25,7 +25,8 @@ def train_ppo(timesteps: int = 2000, model_save_path: str = "models/ppo_agent.zi
         print("[ERROR] stable_baselines3 is not installed. Run: pip install stable-baselines3")
         return
 
-    env = DisasterGymWrapper(grid_size=10, num_agents=3, max_victims=6, seed=42)
+    # Match default API/CLI configuration (num_agents=3, max_victims=8 -> obs_dim=52)
+    env = DisasterGymWrapper(grid_size=10, num_agents=3, max_victims=8, seed=42)
 
     # Multi-Input / MLP policy for discrete multi-agent actions
     model = PPO(

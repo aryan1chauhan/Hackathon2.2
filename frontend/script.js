@@ -50,6 +50,7 @@ const elements = {
     coordinated: document.getElementById("btn-mode-coordinated"),
     greedy: document.getElementById("btn-mode-greedy"),
     llm: document.getElementById("btn-mode-llm"),
+    ppo: document.getElementById("btn-mode-ppo"),
   },
 };
 
@@ -217,10 +218,13 @@ function renderFullState(simState) {
       aToken.id = `agent-token-${a.id}`;
       aToken.textContent = `A${a.id}`;
 
-      if (a.carrying !== null && a.carrying !== undefined) {
+      const carryIds = Array.isArray(a.carrying_victim_ids)
+        ? a.carrying_victim_ids
+        : (a.carrying !== null && a.carrying !== undefined ? [a.carrying] : []);
+      if (carryIds.length > 0) {
         const carryBadge = document.createElement("span");
         carryBadge.className = "agent-carrying-badge";
-        carryBadge.textContent = `+V${a.carrying}`;
+        carryBadge.textContent = `+${carryIds.map((id) => `V${id}`).join(",")}`;
         aToken.appendChild(carryBadge);
       }
 
@@ -253,7 +257,7 @@ function processDeltaEvents(events) {
       .map(([aid, task]) => `A${aid}→${task || "wait"}`)
       .join(", ");
     if (summaryList) {
-      const tag = state.mode === "llm" ? "LLM" : "COORD";
+      const tag = state.mode === "llm" ? "LLM" : state.mode === "ppo" ? "PPO" : "COORD";
       const cat = state.mode === "llm" ? "llm" : "coordinator";
       appendLog(tag, `Fleet assignments: ${summaryList}`, cat);
     }
@@ -267,8 +271,15 @@ function renderAgentRoster(agentStats) {
     const card = document.createElement("div");
     card.className = "agent-card";
 
-    const isCarrying = a.carrying !== null && a.carrying !== undefined;
-    const statusText = isCarrying ? `Carrying V${a.carrying}` : a.state;
+    const carryIds = Array.isArray(a.carrying_victim_ids)
+      ? a.carrying_victim_ids
+      : (a.carrying !== null && a.carrying !== undefined ? [a.carrying] : []);
+    const carryCount = typeof a.carrying_count === "number" ? a.carrying_count : carryIds.length;
+    const maxCap = typeof a.max_capacity === "number" ? a.max_capacity : 2;
+    const isCarrying = carryCount > 0;
+    const statusText = isCarrying
+      ? `Carrying ${carryIds.map((id) => `V${id}`).join(", ")} (${carryCount}/${maxCap})`
+      : a.state;
     const statusClass = isCarrying ? "carrying" : "idle";
 
     card.innerHTML = `

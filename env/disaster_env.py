@@ -146,6 +146,7 @@ class DisasterReliefEnv:
         num_shelters: int = 2,
         num_depots: int = 2,
         max_victims: int = 6,
+        num_obstacles: Optional[int] = None,
         seed: Optional[int] = None,
         spawn_policy: Optional[SpawnPolicy] = None,
     ):
@@ -154,6 +155,7 @@ class DisasterReliefEnv:
         self.num_shelters = num_shelters
         self.num_depots = num_depots
         self.max_victims = max_victims
+        self.num_obstacles: Optional[int] = max(0, int(num_obstacles)) if num_obstacles is not None else None
         self.seed_val = seed
         self.spawn_policy = spawn_policy if spawn_policy is not None else DefaultSpawnPolicy()
 
@@ -176,12 +178,18 @@ class DisasterReliefEnv:
 
         self.reset(seed=self.seed_val)
 
-    def reset(self, seed: Optional[int] = None) -> Dict[str, Any]:
+    def reset(
+        self,
+        seed: Optional[int] = None,
+        num_obstacles: Optional[int] = None,
+    ) -> Dict[str, Any]:
         """Resets the environment to initial state."""
         if seed is not None:
             self.seed_val = seed
             random.seed(seed)
             np.random.seed(seed)
+        if num_obstacles is not None:
+            self.num_obstacles = max(0, int(num_obstacles))
 
         self.grid = np.zeros((self.grid_size, self.grid_size), dtype=np.int32)
         self.total_rescued = 0
@@ -207,17 +215,33 @@ class DisasterReliefEnv:
             self.grid[d[1], d[0]] = CellType.DEPOT
 
         # 2. Place static obstacle cells (rubble / damaged roads)
-        # Avoid blocking depots and shelters
+        # Preserve the canonical 8 positions first for seed determinism, then sample extras if requested.
         candidate_obstacles = [
             (3, 1), (3, 2), (3, 3),
             (6, 6), (6, 7), (6, 8),
-            (2, 5), (7, 4)
+            (2, 5), (7, 4),
         ]
+        reserved = set(self.shelters) | set(self.depots)
+        target_obstacles = self.num_obstacles
         for obs in candidate_obstacles:
-            if 0 <= obs[0] < self.grid_size and 0 <= obs[1] < self.grid_size:
-                if obs not in self.shelters and obs not in self.depots:
-                    self.obstacles.add(obs)
-                    self.grid[obs[1], obs[0]] = CellType.OBSTACLE
+            if target_obstacles is not None and len(self.obstacles) >= target_obstacles:
+                break
+            if 0 <= obs[0] < self.grid_size and 0 <= obs[1] < self.grid_size and obs not in reserved:
+                self.obstacles.add(obs)
+                self.grid[obs[1], obs[0]] = CellType.OBSTACLE
+
+        if target_obstacles is not None and len(self.obstacles) < target_obstacles:
+            free_cells = [
+                (x, y)
+                for x in range(self.grid_size)
+                for y in range(self.grid_size)
+                if (x, y) not in reserved and (x, y) not in self.obstacles
+            ]
+            random.shuffle(free_cells)
+            remaining = min(target_obstacles - len(self.obstacles), len(free_cells))
+            for obs in free_cells[:remaining]:
+                self.obstacles.add(obs)
+                self.grid[obs[1], obs[0]] = CellType.OBSTACLE
 
         # 3. Initialize agents at depots
         for i in range(self.num_agents):

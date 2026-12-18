@@ -173,3 +173,60 @@ def test_coordinated_mode_reports_effective_executor_targets_and_no_duplicates()
     assert res["events"]["assignments"]["1"] is None
     assert res["metrics"]["agent_stats"][0]["current_task"] == f"rescue V{v0_id}"
     assert res["metrics"]["agent_stats"][1]["current_task"] is None
+
+
+def test_ppo_mode_runner_and_api_endpoints():
+    """Verify mode='ppo' steps cleanly through both run_episode and FastAPI endpoints."""
+    res = run_episode(mode="ppo", steps=10, seed=42, num_agents=3, num_victims=8, verbose=False)
+    assert res["summary"]["mode"] == "ppo"
+    assert res["summary"]["steps"] == 10
+    assert len(res["trace"]) == 10
+
+    r_reset = client.post("/reset", json={"mode": "ppo", "seed": 42, "num_agents": 3, "num_victims": 8})
+    assert r_reset.status_code == 200
+    assert r_reset.json()["mode"] == "ppo"
+
+    r_step = client.post("/step")
+    assert r_step.status_code == 200
+    body = r_step.json()
+    assert body["state"]["step"] == 1
+    assert len(body["events"]["assignments"]) == 3
+    assert all(v in ("ppo_policy", "ppo_fallback") for v in body["events"]["assignments"].values())
+
+
+def test_api_serializes_multi_victim_inventory():
+    """Verify API exposes carrying_victim_ids, carrying_count, and max_capacity for 2 carried victims."""
+    from backend.api import sim_manager, ResetRequest
+
+    sim_manager.reset(ResetRequest(mode="coordinated", seed=42, num_victims=4))
+    v0, v1 = sim_manager.env.victims[0], sim_manager.env.victims[1]
+    sim_manager.env.agents[0].inventory = [v0, v1]
+    sim_manager.env.agents[0].state = "carrying"
+
+    state = client.get("/state").json()
+    agent0 = state["agents"][0]
+    assert agent0["carrying"] == v0.id
+    assert agent0["carrying_victim_ids"] == [v0.id, v1.id]
+    assert agent0["carrying_count"] == 2
+    assert agent0["max_capacity"] == 2
+
+    stat0 = state["metrics"]["agent_stats"][0]
+    assert stat0["carrying_victim_ids"] == [v0.id, v1.id]
+    assert stat0["carrying_count"] == 2
+    assert stat0["max_capacity"] == 2
+
+
+def test_api_reset_validation_and_num_obstacles():
+    """Verify ResetRequest returns 422 on out-of-bounds params and passes num_obstacles to env."""
+    bad = client.post("/reset", json={"grid_size": 2})
+    assert bad.status_code == 422
+    bad_agents = client.post("/reset", json={"num_agents": 0})
+    assert bad_agents.status_code == 422
+    bad_obs = client.post("/reset", json={"num_obstacles": -1})
+    assert bad_obs.status_code == 422
+
+    ok = client.post("/reset", json={"mode": "coordinated", "seed": 42, "grid_size": 8, "num_obstacles": 15})
+    assert ok.status_code == 200
+    grid_matrix = ok.json()["grid_matrix"]
+    obstacle_count = sum(1 for row in grid_matrix for cell in row if cell == 1)
+    assert obstacle_count == 15
