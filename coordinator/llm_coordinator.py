@@ -4,6 +4,7 @@ Cognitive LLM Coordinator with Schema Validation, Deduplication, and Heuristic C
 
 import json
 import re
+import threading
 from typing import Dict, Any, Optional, Callable, Set
 from agents.greedy_agent import manhattan_distance
 from env.constants import STATE_CARRYING
@@ -95,28 +96,82 @@ def make_smart_llm_client() -> Callable[[str], str]:
     """
     Heuristic circuit breaker client.
     When external LLM APIs are unreachable, times out, or lack API keys (EC-4.3),
-    generates optimal priority assignments in valid JSON format.
+    generates valid priority assignments dynamically across all agents present in the prompt.
     """
     def fallback_client(prompt: str) -> str:
-        # Extract victim IDs and urgencies from prompt summary if present
-        victim_matches = re.findall(r"Victim (\d+).*?urgency=(\d+\.?\d*)", prompt)
-        victim_urgencies = []
-        for vid, urg in victim_matches:
+        # Parse agents (id, pos, status) from summarize_state() output when available
+        agent_matches = re.findall(
+            r"Agent (\d+) at \((-?\d+),\s*(-?\d+)\):\s*([^\n,]+)",
+            prompt,
+        )
+        agents = []
+        for aid_s, ax_s, ay_s, status in agent_matches:
             try:
-                victim_urgencies.append((int(vid), float(urg)))
+                agents.append((
+                    int(aid_s),
+                    (int(ax_s), int(ay_s)),
+                    status.strip().lower().startswith("carrying"),
+                ))
             except ValueError:
                 pass
+        agents.sort(key=lambda a: a[0])
 
-        # Sort victims by highest urgency
-        victim_urgencies.sort(key=lambda x: -x[1])
+        # Parse victims (id, pos, urgency); fall back to id/urgency if coords are absent
+        victim_pos_matches = re.findall(
+            r"Victim (\d+) at \((-?\d+),\s*(-?\d+)\).*?urgency=(\d+\.?\d*)",
+            prompt,
+        )
+        victims = []
+        if victim_pos_matches:
+            for vid_s, vx_s, vy_s, urg_s in victim_pos_matches:
+                try:
+                    victims.append((int(vid_s), (int(vx_s), int(vy_s)), float(urg_s)))
+                except ValueError:
+                    pass
+        else:
+            for vid_s, urg_s in re.findall(r"Victim (\d+).*?urgency=(\d+\.?\d*)", prompt):
+                try:
+                    victims.append((int(vid_s), None, float(urg_s)))
+                except ValueError:
+                    pass
 
-        # Assign up to 3 agents
-        assignments = {}
-        for aid in range(3):
-            if aid < len(victim_urgencies):
-                assignments[str(aid)] = f"rescue V{victim_urgencies[aid][0]}"
+        if not agents:
+            # Minimal prompt fallback with no Agent lines
+            victims.sort(key=lambda x: -x[2])
+            assignments = {
+                str(aid): (f"rescue V{victims[aid][0]}" if aid < len(victims) else "wait")
+                for aid in range(3)
+            }
+            return json.dumps(assignments)
+
+        assignments: Dict[str, str] = {str(aid): "wait" for aid, _, _ in agents}
+        idle_agents = [(aid, pos) for aid, pos, is_carrying in agents if not is_carrying]
+
+        if idle_agents and victims:
+            if all(pos is not None for _, pos, _ in victims):
+                # Greedy best score matching: higher urgency and shorter Manhattan distance
+                scored_pairs = []
+                for aid, apos in idle_agents:
+                    for vid, vpos, urg in victims:
+                        dist = manhattan_distance(apos, vpos)
+                        score = (4.0 * urg) - float(dist)
+                        scored_pairs.append((-score, aid, vid))
+                scored_pairs.sort()
+
+                assigned_agents: Set[int] = set()
+                assigned_victims: Set[int] = set()
+                for _, aid, vid in scored_pairs:
+                    if aid in assigned_agents or vid in assigned_victims:
+                        continue
+                    assignments[str(aid)] = f"rescue V{vid}"
+                    assigned_agents.add(aid)
+                    assigned_victims.add(vid)
+                    if len(assigned_agents) == len(idle_agents) or len(assigned_victims) == len(victims):
+                        break
             else:
-                assignments[str(aid)] = "wait"
+                victims.sort(key=lambda x: -x[2])
+                for (aid, _), (vid, _, _) in zip(idle_agents, victims):
+                    assignments[str(aid)] = f"rescue V{vid}"
 
         return json.dumps(assignments)
 
@@ -144,7 +199,7 @@ def make_gemini_client(api_key: Optional[str] = None) -> Callable[[str], str]:
         import google.generativeai as genai
         genai.configure(api_key=key)
 
-        candidate_models = ["gemini-3.8-flash", "gemini-2.5-flash", "gemini-1.5-flash", "gemini-flash-latest"]
+        candidate_models = ["gemini-2.5-flash", "gemini-2.0-flash", "gemini-1.5-flash", "gemini-flash-latest"]
         last_err = None
 
         for model_name in candidate_models:
@@ -203,6 +258,7 @@ class LLMCoordinator:
         self.assign_interval = assign_interval
         self.last_assigned_step = -1
         self.current_assignments: Dict[str, Optional[str]] = {}
+        self._lock = threading.Lock()
 
     def summarize_state(self, obs: Dict[str, Any]) -> str:
         """Serializes current disaster observation into concise markdown state summary."""
@@ -280,24 +336,25 @@ class LLMCoordinator:
         ]
         valid_vids: Set[int] = {v["id"] for v in active_victims}
 
-        # Check cached macro-plan if within assign_interval and targets remain valid
-        if (
-            self.last_assigned_step >= 0
-            and step - self.last_assigned_step < self.assign_interval
-            and self.current_assignments
-        ):
-            all_valid = True
-            for aid_str, task_str in self.current_assignments.items():
-                if task_str and task_str.startswith("rescue V"):
-                    try:
-                        vid = int(task_str.replace("rescue V", ""))
-                        if vid not in valid_vids:
-                            all_valid = False
-                            break
-                    except ValueError:
-                        pass
-            if all_valid:
-                return self.current_assignments
+        # Check cached macro-plan under lock if within assign_interval and targets remain valid
+        with self._lock:
+            if (
+                self.last_assigned_step >= 0
+                and step - self.last_assigned_step < self.assign_interval
+                and self.current_assignments
+            ):
+                all_valid = True
+                for aid_str, task_str in self.current_assignments.items():
+                    if task_str and task_str.startswith("rescue V"):
+                        try:
+                            vid = int(task_str.replace("rescue V", ""))
+                            if vid not in valid_vids:
+                                all_valid = False
+                                break
+                        except ValueError:
+                            pass
+                if all_valid:
+                    return dict(self.current_assignments)
 
         summary = self.summarize_state(obs)
         prompt = self.build_prompt(summary, num_agents)
@@ -316,6 +373,9 @@ class LLMCoordinator:
             valid_victim_ids=valid_vids,
         )
 
-        self.current_assignments = assignments
-        self.last_assigned_step = step
-        return assignments
+        # Guard shared state and avoid an older step overwriting a newer plan
+        with self._lock:
+            if step >= self.last_assigned_step:
+                self.current_assignments = dict(assignments)
+                self.last_assigned_step = step
+        return dict(assignments)

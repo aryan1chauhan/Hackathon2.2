@@ -7,7 +7,8 @@ robust JSON serialization of NumPy arrays, delta event tracking, and metrics cal
 import os
 import sys
 import asyncio
-from typing import Dict, Any, List, Optional
+import logging
+from typing import Dict, Any, List, Optional, Tuple
 import numpy as np
 
 # Ensure local module priority
@@ -23,6 +24,21 @@ from env import DisasterReliefEnv, CellType, Severity
 from agents import GreedyAgent, TaskExecutor, MultiAgentController
 from backend.coordinator.simple_coordinator import SimpleCoordinator
 from coordinator.llm_coordinator import LLMCoordinator
+
+logger = logging.getLogger(__name__)
+
+
+def _parse_victim_id(task: Optional[str]) -> Optional[int]:
+    """Extracts integer victim ID from 'rescue V<id>' task string, or None."""
+    if not task or not isinstance(task, str):
+        return None
+    clean = task.strip().lower()
+    if not clean.startswith("rescue v"):
+        return None
+    try:
+        return int(clean.replace("rescue v", "").strip())
+    except ValueError:
+        return None
 
 
 app = FastAPI(
@@ -62,6 +78,10 @@ class SimulationManager:
         self.coordinator: Optional[Any] = None
         self._interim_coordinator = SimpleCoordinator(assign_interval=1, urgency_weight=4.0)
         self._llm_task: Optional[asyncio.Task] = None
+        self._llm_task_meta: Optional[Tuple[int, int]] = None
+        self._run_id: int = 0
+        self._plan_seq: int = 0
+        self._applied_plan_seq: int = -1
         self._cached_assignments: Dict[str, Optional[str]] = {}
         self.last_assignments: Dict[int, Optional[str]] = {}
         self.previous_rescued_ids: set = set()
@@ -73,9 +93,13 @@ class SimulationManager:
         self.mode = req.mode.lower()
         self.seed = req.seed
 
+        self._run_id += 1
+        self._plan_seq = 0
+        self._applied_plan_seq = -1
         if self._llm_task is not None and not self._llm_task.done():
             self._llm_task.cancel()
         self._llm_task = None
+        self._llm_task_meta = None
         self._cached_assignments = {}
 
         self.env = DisasterReliefEnv(
@@ -124,25 +148,82 @@ class SimulationManager:
             actions = self.controller.act(obs)
             assignments = {i: "greedy_nearest" for i in range(len(self.env.agents))}
         elif self.mode == "coordinated":
+            # Active, uncarried victims plus victims currently carried by each agent
+            carried_vids = {
+                v.id
+                for a in self.env.agents
+                for v in (a.inventory or ([a.carrying_victim] if a.carrying_victim is not None else []))
+            }
+            active_vids = {
+                v.id
+                for v in self.env.victims
+                if not v.rescued and not v.died and v.id not in carried_vids
+            }
+            claimed_vids = set()
+            for aid, agent in enumerate(self.env.agents):
+                target_vid = self.executor._targets[aid]
+                if target_vid is None:
+                    continue
+                self_carried = {
+                    v.id
+                    for v in (agent.inventory or ([agent.carrying_victim] if agent.carrying_victim is not None else []))
+                }
+                if target_vid not in active_vids and target_vid not in self_carried:
+                    self.executor.set_assignment(aid, None)
+                else:
+                    claimed_vids.add(target_vid)
+
             raw_assignments = self.coordinator.assign(obs, step=current_step)
-            assignments = {}
             for aid_key, task in raw_assignments.items():
                 aid = int(aid_key)
-                assignments[aid] = task
                 if task is not None and self.executor._targets[aid] is None:
-                    self.executor.set_assignment(aid, task)
+                    vid = _parse_victim_id(task)
+                    if vid is None or vid not in claimed_vids:
+                        self.executor.set_assignment(aid, task)
+                        if vid is not None:
+                            claimed_vids.add(vid)
+
+            # Report the actual effective target held by TaskExecutor for each agent
+            assignments = {
+                aid: self.executor.get_assignment(aid)
+                for aid in range(len(self.env.agents))
+            }
             actions = self.executor.act(obs)
         elif self.mode == "llm":
-            # 1. Harvest finished background LLM task if ready
+            # 1. Harvest finished background LLM task if it belongs to the current run and is newer
             if self._llm_task is not None and self._llm_task.done():
+                task_run_id, task_seq = self._llm_task_meta or (self._run_id, self._plan_seq)
                 try:
                     res = self._llm_task.result()
-                    if isinstance(res, dict):
+                    if (
+                        task_run_id == self._run_id
+                        and task_seq >= self._applied_plan_seq
+                        and isinstance(res, dict)
+                    ):
                         for k, v in res.items():
                             self._cached_assignments[str(k)] = v
-                except Exception:
-                    pass
+                        self._applied_plan_seq = task_seq
+                    elif task_run_id != self._run_id:
+                        logger.debug(
+                            "Discarded stale LLM task result (task_run_id=%d, current_run_id=%d)",
+                            task_run_id,
+                            self._run_id,
+                        )
+                except asyncio.CancelledError:
+                    logger.debug(
+                        "Background LLM task cancelled (run_id=%d, seq=%d)",
+                        task_run_id,
+                        task_seq,
+                    )
+                except Exception as exc:
+                    logger.warning(
+                        "Background LLM planning task failed (run_id=%d, seq=%d): %s",
+                        task_run_id,
+                        task_seq,
+                        type(exc).__name__,
+                    )
                 self._llm_task = None
+                self._llm_task_meta = None
 
             # 2. Check if a new async LLM task should be dispatched in background
             try:
@@ -151,39 +232,61 @@ class SimulationManager:
                 loop = None
 
             if self._llm_task is None:
+                self._plan_seq += 1
+                dispatch_run_id = self._run_id
+                dispatch_seq = self._plan_seq
+                coordinator = self.coordinator
                 if loop is not None:
+                    self._llm_task_meta = (dispatch_run_id, dispatch_seq)
                     self._llm_task = loop.create_task(
-                        asyncio.to_thread(self.coordinator.assign, obs, current_step)
+                        asyncio.to_thread(coordinator.assign, obs, current_step)
                     )
                 else:
                     # Synchronous fallback when running outside active asyncio event loop
-                    res = self.coordinator.assign(obs, step=current_step)
+                    res = coordinator.assign(obs, step=current_step)
                     if isinstance(res, dict):
                         for k, v in res.items():
                             self._cached_assignments[str(k)] = v
+                        self._applied_plan_seq = dispatch_seq
 
             # 3. Apply cached assignments or bridge with interim coordinator
             assignments = {}
             interim_needed = False
-            active_vids = {v.id for v in self.env.victims if not v.rescued and not v.died}
+            carried_vids = {
+                v.id
+                for a in self.env.agents
+                for v in (a.inventory or ([a.carrying_victim] if a.carrying_victim is not None else []))
+            }
+            active_vids = {
+                v.id
+                for v in self.env.victims
+                if not v.rescued and not v.died and v.id not in carried_vids
+            }
+            claimed_vids = set()
+            for aid, agent in enumerate(self.env.agents):
+                target_vid = self.executor._targets[aid]
+                if target_vid is None:
+                    continue
+                self_carried = {
+                    v.id
+                    for v in (agent.inventory or ([agent.carrying_victim] if agent.carrying_victim is not None else []))
+                }
+                if target_vid not in active_vids and target_vid not in self_carried:
+                    self.executor.set_assignment(aid, None)
+                else:
+                    claimed_vids.add(target_vid)
 
             for aid in range(len(self.env.agents)):
                 task = self._cached_assignments.get(str(aid))
                 if self.executor._targets[aid] is None:
                     valid_task = False
-                    if task and task.startswith("rescue V"):
-                        try:
-                            vid = int(task.replace("rescue V", "").strip())
-                            if vid in active_vids:
-                                self.executor.set_assignment(aid, task)
-                                assignments[aid] = task
-                                valid_task = True
-                        except ValueError:
-                            pass
+                    vid = _parse_victim_id(task)
+                    if vid is not None and vid in active_vids and vid not in claimed_vids:
+                        self.executor.set_assignment(aid, task)
+                        claimed_vids.add(vid)
+                        valid_task = True
                     if not valid_task:
                         interim_needed = True
-                else:
-                    assignments[aid] = self.executor.get_assignment(aid)
 
             # 4. Instantaneous zero-latency interim bridge for idle agents
             if interim_needed:
@@ -191,10 +294,17 @@ class SimulationManager:
                 for aid_key, interim_task in interim.items():
                     aid = int(aid_key)
                     if self.executor._targets[aid] is None and interim_task is not None:
-                        self.executor.set_assignment(aid, interim_task)
-                        assignments[aid] = interim_task
-                        self._cached_assignments[str(aid)] = interim_task
+                        vid = _parse_victim_id(interim_task)
+                        if vid is None or vid not in claimed_vids:
+                            self.executor.set_assignment(aid, interim_task)
+                            if vid is not None:
+                                claimed_vids.add(vid)
+                            self._cached_assignments[str(aid)] = interim_task
 
+            assignments = {
+                aid: self.executor.get_assignment(aid)
+                for aid in range(len(self.env.agents))
+            }
             actions = self.executor.act(obs)
 
         self.last_assignments = assignments

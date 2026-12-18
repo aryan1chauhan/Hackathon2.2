@@ -38,11 +38,13 @@ class DisasterGymWrapper(gym.Env):
         num_agents: int = 3,
         max_victims: int = 8,
         seed: Optional[int] = 42,
+        max_steps: int = 100,
     ):
         super().__init__()
         self.grid_size = grid_size
         self.num_agents = num_agents
         self.max_victims = max_victims
+        self.max_steps = max_steps
 
         self.env = DisasterReliefEnv(
             grid_size=grid_size,
@@ -96,8 +98,16 @@ class DisasterGymWrapper(gym.Env):
             else:
                 features.extend([0.0, 0.0])
 
-        # 4. Victims (4 features each, up to max_victims)
-        active_victims = [v for v in self.env.victims if not v.rescued and not v.died]
+        # 4. Victims (4 features each, up to max_victims; exclude carried victims)
+        carried_ids = {
+            v.id
+            for a in self.env.agents
+            for v in (a.inventory or ([a.carrying_victim] if a.carrying_victim is not None else []))
+        }
+        active_victims = [
+            v for v in self.env.victims
+            if not v.rescued and not v.died and v.id not in carried_ids
+        ]
         for i in range(self.max_victims):
             if i < len(active_victims):
                 v = active_victims[i]
@@ -118,9 +128,7 @@ class DisasterGymWrapper(gym.Env):
         options: Optional[Dict[str, Any]] = None,
     ) -> Tuple[np.ndarray, Dict[str, Any]]:
         super().reset(seed=seed)
-        if seed is not None:
-            self.env.seed = seed
-        obs = self.env.reset()
+        obs = self.env.reset(seed=seed)
         flat_obs = self._extract_observation(obs)
         return flat_obs, {}
 
@@ -133,15 +141,10 @@ class DisasterGymWrapper(gym.Env):
         obs, rewards, done, info = self.env.step(joint_actions)
         flat_obs = self._extract_observation(obs)
 
-        # Collective team reward
+        # Collective team reward (env.step already applies move, pickup, rescue, and death rewards)
         team_reward = float(sum(rewards))
 
-        # Reward shaping: +10 per rescue, -5 per expired victim, -0.05 step penalty
-        team_reward += float(info.get("new_rescues", 0) * 10.0)
-        team_reward -= float(info.get("new_deaths", 0) * 5.0)
-        team_reward -= 0.05
-
-        truncated = self.env.step_count >= 100
+        truncated = self.env.step_count >= self.max_steps
         terminated = bool(done)
 
         return flat_obs, team_reward, terminated, truncated, info

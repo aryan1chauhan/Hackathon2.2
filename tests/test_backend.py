@@ -114,3 +114,62 @@ def test_api_llm_mode_non_blocking_interim_bridge():
     # Check that agents received valid targets (either from cached LLM or interim bridge)
     assignments = data["events"]["assignments"]
     assert len(assignments) == 3
+
+
+def test_simulation_manager_rejects_stale_llm_task_after_reset():
+    """Verify an in-flight LLM task from before /reset cannot overwrite the new run's cache."""
+    import asyncio
+    from backend.api import ResetRequest
+
+    mgr = SimulationManager()
+    mgr.reset(ResetRequest(mode="llm", seed=42))
+
+    # Avoid live API call when step() runs synchronously outside an event loop
+    class _StubCoord:
+        def assign(self, obs, step=0):
+            return {"0": "wait", "1": "wait", "2": "wait"}
+
+    mgr.coordinator = _StubCoord()
+
+    async def _run():
+        old_run_id = mgr._run_id
+        stale_task = asyncio.create_task(asyncio.sleep(0, result={"0": "rescue V999"}))
+        await stale_task
+
+        # Reset advances run_id, then simulate stale task arriving on the new run
+        mgr.reset(ResetRequest(mode="llm", seed=99))
+        mgr.coordinator = _StubCoord()
+        mgr._llm_task = stale_task
+        mgr._llm_task_meta = (old_run_id, 1)
+
+        mgr.step()
+        assert mgr._cached_assignments.get("0") != "rescue V999"
+
+    asyncio.run(_run())
+
+
+def test_coordinated_mode_reports_effective_executor_targets_and_no_duplicates():
+    """Verify events.assignments and agent_stats.current_task match actual TaskExecutor targets."""
+    from backend.api import ResetRequest
+
+    mgr = SimulationManager()
+    mgr.reset(ResetRequest(mode="coordinated", seed=42))
+    v0_id = mgr.env.victims[0].id
+    v1_id = mgr.env.victims[1].id
+
+    # Agent 0 is already busy pursuing v0
+    mgr.executor.set_assignment(0, f"rescue V{v0_id}")
+
+    class _OverrideCoord:
+        def assign(self, obs, step=0):
+            # Proposes overriding busy agent 0 with v1 and assigning idle agent 1 to busy agent 0's v0
+            return {0: f"rescue V{v1_id}", 1: f"rescue V{v0_id}", 2: None}
+
+    mgr.coordinator = _OverrideCoord()
+    res = mgr.step()
+
+    # Agent 0 must keep V{v0_id} and report it; agent 1 must NOT duplicate V{v0_id}
+    assert res["events"]["assignments"]["0"] == f"rescue V{v0_id}"
+    assert res["events"]["assignments"]["1"] is None
+    assert res["metrics"]["agent_stats"][0]["current_task"] == f"rescue V{v0_id}"
+    assert res["metrics"]["agent_stats"][1]["current_task"] is None

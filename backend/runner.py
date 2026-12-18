@@ -20,6 +20,18 @@ from backend.coordinator.simple_coordinator import SimpleCoordinator
 from coordinator.llm_coordinator import LLMCoordinator
 
 
+def _parse_victim_id(task: Optional[str]) -> Optional[int]:
+    if not task or not isinstance(task, str):
+        return None
+    clean = task.strip().lower()
+    if not clean.startswith("rescue v"):
+        return None
+    try:
+        return int(clean.replace("rescue v", "").strip())
+    except ValueError:
+        return None
+
+
 def run_episode(
     mode: str = "coordinated",
     steps: int = 40,
@@ -69,12 +81,44 @@ def run_episode(
             actions = controller.act(obs)
             assignments = {str(i): "greedy_nearest" for i in range(num_agents)}
         else:
+            carried_vids = {
+                v.id
+                for a in env.agents
+                for v in (a.inventory or ([a.carrying_victim] if a.carrying_victim is not None else []))
+            }
+            active_vids = {
+                v.id
+                for v in env.victims
+                if not v.rescued and not v.died and v.id not in carried_vids
+            }
+            claimed_vids = set()
+            for aid, agent in enumerate(env.agents):
+                target_vid = executor._targets[aid]
+                if target_vid is None:
+                    continue
+                self_carried = {
+                    v.id
+                    for v in (agent.inventory or ([agent.carrying_victim] if agent.carrying_victim is not None else []))
+                }
+                if target_vid not in active_vids and target_vid not in self_carried:
+                    executor.set_assignment(aid, None)
+                else:
+                    claimed_vids.add(target_vid)
+
             raw_assignments = coordinator.assign(obs, step=s)
             for aid_key, task in raw_assignments.items():
                 aid = int(aid_key)
-                assignments[str(aid)] = task
                 if task is not None and executor._targets[aid] is None:
-                    executor.set_assignment(aid, task)
+                    vid = _parse_victim_id(task)
+                    if vid is None or vid not in claimed_vids:
+                        executor.set_assignment(aid, task)
+                        if vid is not None:
+                            claimed_vids.add(vid)
+
+            assignments = {
+                str(aid): executor.get_assignment(aid)
+                for aid in range(num_agents)
+            }
             actions = executor.act(obs)
 
         next_obs, rewards, done, info = env.step(actions)

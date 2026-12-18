@@ -123,3 +123,75 @@ def test_llm_coordinator_circuit_breaker_on_exception():
     assert len(assignments) == 2
     assert "0" in assignments
     assert "1" in assignments
+
+
+def test_smart_llm_client_dynamic_agents_carrying_and_distance():
+    """Verify fallback heuristic supports != 3 agents, skips carrying agents, and uses distance/urgency."""
+    import json
+
+    prompt = (
+        "Disaster Simulation State (Grid 10x10, Step 5):\n"
+        "Agents:\n"
+        "- Agent 0 at (1, 1): carrying V9, total_rescues=1\n"
+        "- Agent 1 at (0, 0): idle, total_rescues=0\n"
+        "- Agent 2 at (9, 9): idle, total_rescues=0\n"
+        "- Agent 3 at (5, 5): idle, total_rescues=0\n"
+        "- Agent 4 at (2, 2): idle, total_rescues=0\n"
+        "Active Victims:\n"
+        "- Victim 1 at (1, 0): severity=SERIOUS, urgency=2.0, wait=1/40\n"
+        "- Victim 2 at (8, 9): severity=SERIOUS, urgency=2.0, wait=1/40\n"
+        "- Victim 3 at (5, 6): severity=CRITICAL, urgency=3.0, wait=1/25\n"
+    )
+    fallback = make_smart_llm_client()
+    parsed = json.loads(fallback(prompt))
+
+    assert set(parsed.keys()) == {"0", "1", "2", "3", "4"}
+    assert parsed["0"] == "wait"  # Already carrying V9
+    assert parsed["1"] == "rescue V1"  # Closest to V1
+    assert parsed["2"] == "rescue V2"  # Closest to V2
+    assert parsed["3"] == "rescue V3"  # Closest & highest urgency V3
+    assert parsed["4"] == "wait"  # No unclaimed victims left
+
+
+def test_llm_coordinator_rejects_out_of_order_cache_overwrite():
+    """Verify an older step returning late does not overwrite a newer LLMCoordinator plan."""
+    import json
+    import threading
+
+    started = threading.Event()
+    gate = threading.Event()
+
+    env = DisasterReliefEnv(grid_size=6, num_agents=1, max_victims=2, seed=42)
+    env.reset()
+    env.victims = []
+    v0 = env._spawn_victim(pos=(1, 0), severity=Severity.STABLE, max_wait=60)
+    v1 = env._spawn_victim(pos=(2, 0), severity=Severity.SERIOUS, max_wait=40)
+
+    def gated_client(prompt: str) -> str:
+        if "Step 1):" in prompt:
+            started.set()
+            gate.wait(timeout=2.0)
+            return json.dumps({"0": f"rescue V{v0.id}"})
+        return json.dumps({"0": f"rescue V{v1.id}"})
+
+    obs_step1 = env.get_observation()
+    obs_step1["step"] = 1
+    obs_step5 = env.get_observation()
+    obs_step5["step"] = 5
+
+    coord = LLMCoordinator(llm_client=gated_client, assign_interval=1)
+
+    t_old = threading.Thread(target=coord.assign, args=(obs_step1, 1))
+    t_old.start()
+    assert started.wait(timeout=2.0)
+
+    # Step 5 finishes first while step 1 is still in flight
+    res_new = coord.assign(obs_step5, step=5)
+    assert res_new["0"] == f"rescue V{v1.id}"
+    assert coord.last_assigned_step == 5
+
+    # Release delayed step 1; cache must stay at step 5
+    gate.set()
+    t_old.join(timeout=2.0)
+    assert coord.last_assigned_step == 5
+    assert coord.current_assignments["0"] == f"rescue V{v1.id}"
