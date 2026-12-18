@@ -13,8 +13,11 @@ from backend.runner import run_episode
 client = TestClient(app)
 
 
-def test_api_reset_endpoint():
-    """Verify /reset endpoint initializes simulation in coordinated, greedy, and llm modes."""
+def test_api_reset_endpoint(monkeypatch):
+    """Verify /reset initializes simulation in coordinated, greedy, llm (offline), and ppo modes."""
+    monkeypatch.delenv("GEMINI_API_KEY", raising=False)
+    monkeypatch.setattr("dotenv.load_dotenv", lambda *args, **kwargs: False)
+
     # Coordinated mode
     res = client.post("/reset", json={"mode": "coordinated", "seed": 42})
     assert res.status_code == 200
@@ -29,6 +32,16 @@ def test_api_reset_endpoint():
     res_greedy = client.post("/reset", json={"mode": "greedy", "seed": 99})
     assert res_greedy.status_code == 200
     assert res_greedy.json()["mode"] == "greedy"
+
+    # LLM mode (offline heuristic fallback)
+    res_llm = client.post("/reset", json={"mode": "llm", "seed": 42})
+    assert res_llm.status_code == 200
+    assert res_llm.json()["mode"] == "llm"
+
+    # PPO mode
+    res_ppo = client.post("/reset", json={"mode": "ppo", "seed": 42})
+    assert res_ppo.status_code == 200
+    assert res_ppo.json()["mode"] == "ppo"
 
 
 def test_api_step_endpoint():
@@ -98,22 +111,44 @@ def test_headless_runner_episode():
     assert "agent_rescues" in summary
 
 
-def test_api_llm_mode_non_blocking_interim_bridge():
-    """Verify LLM mode initializes background coordination and executes step with interim bridge."""
-    res_reset = client.post("/reset", json={"mode": "llm", "seed": 42})
-    assert res_reset.status_code == 200
-    assert res_reset.json()["mode"] == "llm"
+def test_api_llm_mode_non_blocking_interim_bridge(monkeypatch):
+    """Verify LLM mode runs offline mock coordinator in background and executes step via interim bridge."""
+    import threading
+    from coordinator.llm_coordinator import LLMCoordinator
 
-    # Step in LLM mode must execute promptly without blocking
-    step_res = client.post("/step")
-    assert step_res.status_code == 200
-    data = step_res.json()
+    release_event = threading.Event()
+    called_event = threading.Event()
 
-    assert data["state"]["step"] == 1
-    assert "assignments" in data["events"]
-    # Check that agents received valid targets (either from cached LLM or interim bridge)
-    assignments = data["events"]["assignments"]
-    assert len(assignments) == 3
+    def slow_mock_llm(prompt: str) -> str:
+        called_event.set()
+        release_event.wait(timeout=2.0)
+        return '{"0": "wait", "1": "wait", "2": "wait"}'
+
+    monkeypatch.delenv("GEMINI_API_KEY", raising=False)
+    monkeypatch.setattr("dotenv.load_dotenv", lambda *args, **kwargs: False)
+    monkeypatch.setattr(
+        "backend.api.LLMCoordinator",
+        lambda *args, **kwargs: LLMCoordinator(llm_client=slow_mock_llm, assign_interval=1),
+    )
+
+    try:
+        res_reset = client.post("/reset", json={"mode": "llm", "seed": 42})
+        assert res_reset.status_code == 200
+        assert res_reset.json()["mode"] == "llm"
+
+        # Step in LLM mode must execute promptly using interim bridge without waiting for slow mock LLM
+        step_res = client.post("/step")
+        assert step_res.status_code == 200
+        data = step_res.json()
+
+        assert data["state"]["step"] == 1
+        assert "assignments" in data["events"]
+        assignments = data["events"]["assignments"]
+        assert len(assignments) == 3
+        assert any(v is not None for v in assignments.values())
+        assert called_event.wait(timeout=1.0)
+    finally:
+        release_event.set()
 
 
 def test_simulation_manager_rejects_stale_llm_task_after_reset():
@@ -230,3 +265,22 @@ def test_api_reset_validation_and_num_obstacles():
     grid_matrix = ok.json()["grid_matrix"]
     obstacle_count = sum(1 for row in grid_matrix for cell in row if cell == 1)
     assert obstacle_count == 15
+
+
+def test_compare_modes_aggregation_and_takeaways():
+    """Verify benchmark aggregation and dynamic takeaway text match input records."""
+    from scripts.compare_modes import aggregate_records, build_takeaways
+
+    stats = {
+        "greedy": aggregate_records([
+            {"rescued": 2, "died": 2, "survival_rate": 50.0, "avg_wait": 10.0, "fairness": 0.6, "runtime_s": 0.01},
+        ]),
+        "coordinated": aggregate_records([
+            {"rescued": 6, "died": 0, "survival_rate": 100.0, "avg_wait": 12.0, "fairness": 0.85, "runtime_s": 0.02},
+        ]),
+    }
+    assert stats["coordinated"]["mean_rescued"] == 6.0
+    assert stats["greedy"]["mean_survival"] == 50.0
+    takeaways = build_takeaways(stats, ["greedy", "coordinated"])
+    assert any("Coordinated" in line and "6.00" in line for line in takeaways)
+    assert any("100.0%" in line for line in takeaways)

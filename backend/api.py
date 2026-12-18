@@ -1,6 +1,6 @@
 """
 FastAPI Backend Gateway for Disaster LLM Coordinator Platform.
-Provides REST endpoints and WebSocket channels for simulation lifecycle management,
+Provides REST endpoints for simulation lifecycle management,
 robust JSON serialization of NumPy arrays, delta event tracking, and metrics calculation.
 """
 
@@ -14,13 +14,13 @@ import numpy as np
 # Ensure local module priority
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
-from fastapi import FastAPI, WebSocket, WebSocketDisconnect
+from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.staticfiles import StaticFiles
-from fastapi.responses import RedirectResponse, JSONResponse
+from fastapi.responses import RedirectResponse
 from pydantic import BaseModel, Field
 
-from env import DisasterReliefEnv, CellType, Severity
+from env import DisasterReliefEnv
 from agents import GreedyAgent, TaskExecutor, MultiAgentController
 from agents.ppo_agent import PPOFleetPolicy
 from backend.coordinator.simple_coordinator import SimpleCoordinator

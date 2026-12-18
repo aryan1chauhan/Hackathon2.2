@@ -6,6 +6,22 @@
 
 const API_BASE = window.location.origin;
 
+const MODE_LABELS = {
+  coordinated: "COORDINATED (HUNGARIAN)",
+  greedy: "DECENTRALIZED (GREEDY)",
+  llm: "LLM COGNITIVE (GEMINI)",
+  ppo: "PPO (RL POLICY)",
+};
+
+function escapeHtml(value) {
+  return String(value)
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;")
+    .replace(/'/g, "&#39;");
+}
+
 // Application State
 const state = {
   mode: "coordinated",
@@ -14,8 +30,8 @@ const state = {
   seed: 42,
   timerId: null,
   isProcessing: false,
-  previousRescued: 0,
-  previousCasualties: 0,
+  requestEpoch: 0,
+  stepAbortController: null,
 };
 
 // DOM Elements
@@ -34,6 +50,7 @@ const elements = {
   kpiWait: document.getElementById("kpi-wait"),
   kpiFairness: document.getElementById("kpi-fairness"),
   fairnessBar: document.getElementById("fairness-bar"),
+  fleetCountBadge: document.getElementById("fleet-count-badge"),
   agentRoster: document.getElementById("agent-roster"),
   consoleStream: document.getElementById("console-stream"),
   btnPlayPause: document.getElementById("btn-play-pause"),
@@ -83,11 +100,21 @@ function appendLog(tag, message, category = "system") {
   const now = new Date();
   const timeStr = now.toTimeString().split(" ")[0];
 
-  entry.innerHTML = `
-    <span class="log-time">[${timeStr}]</span>
-    <span class="log-tag tag-${category}">${tag}</span>
-    <span class="log-msg">${message}</span>
-  `;
+  const timeEl = document.createElement("span");
+  timeEl.className = "log-time";
+  timeEl.textContent = `[${timeStr}]`;
+
+  const tagEl = document.createElement("span");
+  tagEl.className = `log-tag tag-${escapeHtml(category)}`;
+  tagEl.textContent = String(tag);
+
+  const msgEl = document.createElement("span");
+  msgEl.className = "log-msg";
+  msgEl.textContent = String(message);
+
+  entry.appendChild(timeEl);
+  entry.appendChild(tagEl);
+  entry.appendChild(msgEl);
 
   elements.consoleStream.appendChild(entry);
   elements.consoleStream.scrollTop = elements.consoleStream.scrollHeight;
@@ -95,6 +122,14 @@ function appendLog(tag, message, category = "system") {
 
 // 3. API Communication
 async function apiReset(mode = state.mode, seed = state.seed) {
+  state.requestEpoch += 1;
+  const epoch = state.requestEpoch;
+  if (state.stepAbortController) {
+    state.stepAbortController.abort();
+    state.stepAbortController = null;
+  }
+  state.isProcessing = false;
+
   try {
     const res = await fetch(`${API_BASE}/reset`, {
       method: "POST",
@@ -103,8 +138,7 @@ async function apiReset(mode = state.mode, seed = state.seed) {
     });
     if (!res.ok) throw new Error(`HTTP ${res.status}`);
     const data = await res.json();
-    state.previousRescued = 0;
-    state.previousCasualties = 0;
+    if (epoch !== state.requestEpoch) return;
     renderFullState(data);
     appendLog(
       "RESET",
@@ -112,18 +146,26 @@ async function apiReset(mode = state.mode, seed = state.seed) {
       "system"
     );
   } catch (err) {
+    if (epoch !== state.requestEpoch) return;
     appendLog("ERROR", `Failed to reset simulation: ${err.message}`, "casualty");
   }
 }
 
 async function apiStep() {
   if (state.isProcessing) return;
+  const epoch = state.requestEpoch;
+  const controller = new AbortController();
+  state.stepAbortController = controller;
   state.isProcessing = true;
 
   try {
-    const res = await fetch(`${API_BASE}/step`, { method: "POST" });
+    const res = await fetch(`${API_BASE}/step`, {
+      method: "POST",
+      signal: controller.signal,
+    });
     if (!res.ok) throw new Error(`HTTP ${res.status}`);
     const data = await res.json();
+    if (epoch !== state.requestEpoch) return;
 
     renderFullState(data.state);
     processDeltaEvents(data.events);
@@ -134,10 +176,14 @@ async function apiStep() {
       elements.statusText.textContent = "EPISODE FINISHED";
     }
   } catch (err) {
+    if (err.name === "AbortError" || epoch !== state.requestEpoch) return;
     appendLog("ERROR", `Step failure: ${err.message}`, "casualty");
     pauseSimulation();
   } finally {
-    state.isProcessing = false;
+    if (state.stepAbortController === controller) {
+      state.stepAbortController = null;
+      state.isProcessing = false;
+    }
   }
 }
 
@@ -145,7 +191,14 @@ async function apiStep() {
 function renderFullState(simState) {
   if (!simState) return;
 
-  const { grid_matrix, agents, victims, shelters, depots, step, metrics } = simState;
+  const { grid_matrix, agents, victims, step, metrics } = simState;
+
+  if (elements.fleetCountBadge) {
+    const count = Array.isArray(agents)
+      ? agents.length
+      : (metrics && Array.isArray(metrics.agent_stats) ? metrics.agent_stats.length : 0);
+    elements.fleetCountBadge.textContent = `${count} Agent${count === 1 ? "" : "s"} Active`;
+  }
 
   // Render KPIs
   elements.kpiStep.textContent = step;
@@ -197,10 +250,13 @@ function renderFullState(simState) {
       const sevClass = v.severity === 3 ? "critical" : v.severity === 2 ? "serious" : "stable";
       vToken.className = `victim-token ${sevClass}`;
       vToken.id = `victim-token-${v.id}`;
-      vToken.innerHTML = `
-        <span>V${v.id}</span>
-        <span class="victim-urgency-pill">${v.urgency.toFixed(1)}</span>
-      `;
+      const vIdSpan = document.createElement("span");
+      vIdSpan.textContent = `V${v.id}`;
+      const urgSpan = document.createElement("span");
+      urgSpan.className = "victim-urgency-pill";
+      urgSpan.textContent = Number(v.urgency).toFixed(1);
+      vToken.appendChild(vIdSpan);
+      vToken.appendChild(urgSpan);
       vToken.title = `Victim V${v.id}: ${v.severity_name} (Urgency: ${v.urgency.toFixed(1)}, Wait: ${v.wait_time}/${v.max_wait})`;
       cell.appendChild(vToken);
     });
@@ -214,7 +270,8 @@ function renderFullState(simState) {
       if (!cell) return;
 
       const aToken = document.createElement("div");
-      aToken.className = `agent-token agent-${a.id}`;
+      const colorIdx = Math.abs(Number(a.id) || 0) % 3;
+      aToken.className = `agent-token agent-${colorIdx}`;
       aToken.id = `agent-token-${a.id}`;
       aToken.textContent = `A${a.id}`;
 
@@ -282,18 +339,20 @@ function renderAgentRoster(agentStats) {
       : a.state;
     const statusClass = isCarrying ? "carrying" : "idle";
 
+    const colorIdx = Math.abs(Number(a.id) || 0) % 3;
+    const taskText = a.current_task ? `Goal: ${escapeHtml(a.current_task)}` : "Goal: Idle / Seeking";
     card.innerHTML = `
       <div class="agent-card-header">
-        <span class="agent-id-badge agent-${a.id}">● Agent ${a.id}</span>
-        <span class="agent-status-pill ${statusClass}">${statusText}</span>
+        <span class="agent-id-badge agent-${colorIdx}">● Agent ${escapeHtml(a.id)}</span>
+        <span class="agent-status-pill ${statusClass}">${escapeHtml(statusText)}</span>
       </div>
       <div class="agent-card-stats">
-        <span>Position: (${a.pos[0]}, ${a.pos[1]})</span>
-        <span>Rescued: <strong>${a.total_rescues}</strong></span>
-        <span>Moves: <strong>${a.total_moves}</strong></span>
+        <span>Position: (${escapeHtml(a.pos[0])}, ${escapeHtml(a.pos[1])})</span>
+        <span>Rescued: <strong>${escapeHtml(a.total_rescues)}</strong></span>
+        <span>Moves: <strong>${escapeHtml(a.total_moves)}</strong></span>
       </div>
       <div>
-        <span class="agent-task-text">${a.current_task ? `Goal: ${a.current_task}` : "Goal: Idle / Seeking"}</span>
+        <span class="agent-task-text">${taskText}</span>
       </div>
     `;
 
@@ -350,7 +409,7 @@ function setupEventListeners() {
       Object.values(elements.modeButtons).forEach((b) => b.classList.remove("active"));
       btn.classList.add("active");
 
-      elements.activeModeTag.textContent = modeKey.toUpperCase();
+      elements.activeModeTag.textContent = MODE_LABELS[modeKey] || modeKey.toUpperCase();
       pauseSimulation();
       apiReset(state.mode, state.seed);
     });
@@ -381,7 +440,9 @@ function setupEventListeners() {
 
   // Seed Input & Randomizer
   elements.seedInput.addEventListener("change", (e) => {
-    state.seed = parseInt(e.target.value, 10) || 42;
+    const parsed = parseInt(e.target.value, 10);
+    state.seed = Number.isNaN(parsed) ? 42 : parsed;
+    elements.seedInput.value = state.seed;
     pauseSimulation();
     apiReset(state.mode, state.seed);
   });
